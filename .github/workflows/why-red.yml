@@ -1,0 +1,24 @@
+name: why-red
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  diagnose:
+    name: diagnose failed CI run
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Diagnose failed run
+        uses: fadhilfathi/why-red@e5cdfcb0f5a237dcdee2a05148c462506baf61a0 # v1.0.0
+        with:
+          run-id: ${{ github.event.workflow_run.html_url }}
+          format: markdown
+          github-token: ${{ secrets.GITHUB_TOKEN }}
