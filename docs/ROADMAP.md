@@ -328,7 +328,7 @@ someone is willing to spend. It has not yet measured anything.
 
 ---
 
-## ☐ P7+ — Corpus/builder language parity (not scheduled)
+## ◐ P7+ — Corpus/builder language parity (context builder landed in v0.2.0)
 
 Named here so it is not lost, not because it is next. Deliberately deferred
 past P4-P6 per the P4 kickoff decision: attempting it mid-P4 risks shipping
@@ -337,20 +337,27 @@ neither a dataset nor a second language.
 **The problem it addresses:** the fixture corpus is deliberately four
 languages (Python, JavaScript, Java, Go) so the round-trip and pre-filter
 tests in P1/P2 exercise more than one tool's SARIF shape. The context builder
-is Python-only by P3's explicit scope. The gap between those two choices is
-what produces the 77.7% `non_python_source` stratum measured in P4 — a
-corpus/builder mismatch, not a capability finding, but one that will recur
-for any future real-world dataset expansion until it is closed.
+was Python-only by P3's explicit scope. The gap between those two choices is
+what produced the 77.7% `non_python_source` stratum measured in P4 — a
+corpus/builder mismatch, not a capability finding, that recurs until closed.
 
-**Acceptance criteria, sketched, not committed:**
+**Acceptance criteria:**
 
-- [ ] Either the corpus gains a Python-only real-world source (a fifth
-      pinned target repo), or the builder gains a second language
-      (`CONTRIBUTING.md`'s "adding a language" section already specifies the
-      per-language checklist: grammar, queries, fixture per query, `FileClass`
-      heuristics, entrypoint detection, eval coverage)
-- [ ] Whichever direction is chosen, re-run `evals/measure_triability.py`
-      afterward and report the new stratification — the 2.9%/82.6% pair from
-      P4 becomes the baseline this phase is measured against
-- [ ] A language is not "supported" until it has eval coverage, per
-      `CONTRIBUTING.md` — this phase does not close until that is true
+- [x] Context builder gains TypeScript and JavaScript support (`tree-sitter-javascript`,
+      `tree-sitter-typescript`, `.scm` queries under `javascript/` and
+      `typescript/`, fixture tests per query, `FileClass` already covers JS/TS,
+      Express/Fastify/Next/Nest/CLI entrypoints, and `DOMPurify`/`escapeHtml`/
+      `validator`/`zod` sanitizers; `v0.2.0`)
+- [x] Re-run `evals/measure_triability.py` against the four pinned checkouts
+      and report the new stratification against the P4 baseline (**3 / 103
+      (2.9%)** triable overall, **19 / 23 (82.6%)** Python findings adjudicable,
+      **80 / 103 (77.7%)** `non_python_source`):
+      - `triable` (`COMPLETE` or `PARTIAL`): **12 / 103 (11.7%)** (`pallets-flask`: 3, `expressjs-express`: 9)
+      - `unsupported_language_source`: **28 / 103 (27.2%)** (down from 80 / 77.7%)
+      - `javascript_enclosing_function_unresolved`: **42 / 103 (40.8%)** (module-scope `app.use(session(...))` / `cookieSession(...)` config calls outside any function)
+      - `python_file_class_test`: **16 / 103 (15.5%)** (adjudicable `TEST` findings)
+      - `python_dynamic_dispatch`: **4 / 103 (3.9%)**
+      - `javascript_caller_search_refused`: **1 / 103 (1.0%)** (`examples/route-map/index.js:37`, `get` exceeded direct-caller refuse threshold)
+- [ ] Add JS/TS eval dataset entries (`evals/dataset/`) covering true and false
+      positives — a language is not fully "supported" for verdict accuracy until
+      it has eval coverage, per `CONTRIBUTING.md`

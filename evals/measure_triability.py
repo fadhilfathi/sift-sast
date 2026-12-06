@@ -26,6 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 from sift.context.builder import build_context_bundle
+from sift.context.queries import language_for_path
 from sift.ingest import loads, results_of
 from sift.ingest.fingerprint import FindingRef, IdentitySource
 from sift.models.context import CompletenessReason, ContextCompleteness
@@ -39,27 +40,30 @@ REPO_FOR_TOOL_TARGET = {
     "mux": "gorilla-mux",
 }
 
-#: Only sift.context.builder is language-aware, and only implicitly: it always
-#: parses with the Python grammar regardless of extension. This script checks
-#: the extension itself so "non-Python source" is its own stratum rather than
-#: being indistinguishable from a real Python parse failure.
-PYTHON_EXTENSIONS = frozenset({".py", ".pyi"})
+
+def _language_bucket(uri: str) -> str | None:
+    lang = language_for_path(uri)
+    if lang is None:
+        return None
+    if lang == "tsx":
+        return "typescript"
+    return lang
 
 
-def _completeness_stratum(finding: FindingRef, repo_root: Path) -> str:
+def _completeness_stratum(finding: FindingRef, repo_root: Path, lang_label: str) -> str:
     bundle = build_context_bundle(finding, repo_root)
     if bundle.completeness in (ContextCompleteness.COMPLETE, ContextCompleteness.PARTIAL):
         return "triable"
 
     reasons = set(bundle.completeness_reasons)
     if CompletenessReason.ENCLOSING_FUNCTION_UNRESOLVED in reasons:
-        return "python_enclosing_function_unresolved"
+        return f"{lang_label}_enclosing_function_unresolved"
     if CompletenessReason.DYNAMIC_DISPATCH in reasons:
-        return "python_dynamic_dispatch"
+        return f"{lang_label}_dynamic_dispatch"
     if CompletenessReason.C_EXTENSION_BOUNDARY in reasons:
-        return "python_c_extension_boundary"
+        return f"{lang_label}_c_extension_boundary"
     if CompletenessReason.CALLER_SEARCH_REFUSED in reasons:
-        return "python_caller_search_refused"
+        return f"{lang_label}_caller_search_refused"
     if CompletenessReason.PATH_TRAVERSAL_REFUSED in reasons:
         return "path_traversal_refused"
     if CompletenessReason.FILE_UNREADABLE in reasons:
@@ -72,15 +76,16 @@ def stratum_for(uri: str | None, line: int | None, repo_root: Path | None) -> st
     if not uri:
         return "no_location"
 
-    if Path(uri).suffix.lower() not in PYTHON_EXTENSIONS:
-        return "non_python_source"
+    lang_label = _language_bucket(uri)
+    if lang_label is None:
+        return "unsupported_language_source"
 
     if repo_root is None:
-        return "python_source_no_repo_checkout"
+        return f"{lang_label}_source_no_repo_checkout"
 
     file_class = classify(uri, repo_root).file_class
     if file_class.value in ("TEST", "VENDORED", "GENERATED", "FIXTURE"):
-        return f"python_file_class_{file_class.value.lower()}"
+        return f"{lang_label}_file_class_{file_class.value.lower()}"
 
     finding = FindingRef(
         correlation_id="measurement",
@@ -91,7 +96,7 @@ def stratum_for(uri: str | None, line: int | None, repo_root: Path | None) -> st
         uri=uri,
         start_line=line or 1,
     )
-    return _completeness_stratum(finding, repo_root)
+    return _completeness_stratum(finding, repo_root, lang_label)
 
 
 def main() -> int:

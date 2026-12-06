@@ -160,6 +160,17 @@ def test_the_third_allowlisted_path_also_suppresses_it(
     assert leaks == []
 
 
+def test_the_js_fixture_allowlisted_path_also_suppresses_it(
+    gitleaks_binary: Path, tmp_path: Path
+) -> None:
+    repo = _make_repo(
+        tmp_path,
+        {"tests/fixtures/js_ts_project/src/server.js": f'const key = "{FAKE_SECRET}";\n'},
+    )
+    leaks = _run_gitleaks(gitleaks_binary, repo)
+    assert leaks == []
+
+
 def test_the_identical_secret_elsewhere_still_fires(gitleaks_binary: Path, tmp_path: Path) -> None:
     """The regression this test exists to catch: an allowlist widened too far.
 

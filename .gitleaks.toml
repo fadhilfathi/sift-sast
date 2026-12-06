@@ -15,5 +15,6 @@ any other file still fires.
 paths = [
   '''^tests/test_redact\.py$''',
   '''^tests/fixtures/python_project/src/app\.py$''',
+  '''^tests/fixtures/js_ts_project/src/server\.js$''',
   '''^tests/test_gitleaks_allowlist\.py$''',
 ]

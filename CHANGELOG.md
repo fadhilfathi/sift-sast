@@ -7,6 +7,41 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+### Added
+
+- **Stage 2, TypeScript and JavaScript context support** (`sift.context`):
+  - Added `tree-sitter-javascript>=0.23` and `tree-sitter-typescript>=0.23`
+    dependencies and `function_bounds.scm`, `calls.scm`, and `imports.scm`
+    queries under `src/sift/context/tree_sitter_queries/javascript/` and
+    `src/sift/context/tree_sitter_queries/typescript/`.
+  - Per-language dispatch across `python` (`.py`, `.pyi`), `javascript`
+    (`.js`, `.jsx`, `.mjs`, `.cjs`), `typescript` (`.ts`, `.mts`, `.cts`),
+    and `tsx` (`.tsx`) with dynamic `CodeSpan.language` population and
+    cross-file ecosystem file discovery.
+  - JS/TS dynamic-dispatch detection (`eval`, `Function` / `new Function`),
+    ES module and CommonJS `require()` import parsing, framework entrypoint
+    detection (Express/Fastify inline & named route handlers, NestJS
+    decorators, Next.js App Router `route.*` and Pages Router `pages/api/`,
+    CLI `commander`/`yargs`/`process.argv`), and JS/TS sanitizer recognition
+    (`DOMPurify.sanitize`, `escapeHtml`, `validator`, and `zod`
+    `.parse`/`.safeParse`).
+  - Fixture tests for every new `.scm` query and end-to-end `ContextBuilder`
+    tests across all JS/TS/TSX extensions, preserving the zero-LLM invariant.
+  - Updated `evals/measure_triability.py` to dispatch across Python and JS/TS.
+
+### Changed
+
+- Measured real-world corpus triability on the 103 generated findings against
+  the four pinned checkouts (`pallets/flask`, `expressjs/express`, `google/gson`,
+  `gorilla/mux`): `triable` (`COMPLETE` or `PARTIAL`) rose from **3 / 103
+  (2.9%)** to **12 / 103 (11.7%)**, while `unsupported_language_source`
+  dropped from **80 (77.7%)** to **28 (27.2%)** (`expressjs-express`: 9
+  `triable`, 1 `javascript_caller_search_refused`, 42 module-scope
+  `javascript_enclosing_function_unresolved`, 3 `unsupported_language_source`).
+  JS/TS eval dataset coverage and live LLM evaluation remain unrun/pending.
+
 ## [0.1.0] - 2026-09-16
 
 First public release. SARIF 2.1.0 in, annotated SARIF 2.1.0 out. The
@@ -143,5 +178,6 @@ before trusting anything about its accuracy.
 - PyPI publishing is not set up for this release; `pip install sift-sast`
   does not work yet. Install from source or via the GitHub Action.
 
-[Unreleased]: https://github.com/fadhilfathi/sift-sast/compare/v0.1.0...main
+[Unreleased]: https://github.com/fadhilfathi/sift-sast/compare/v0.2.0...main
+[0.2.0]: https://github.com/fadhilfathi/sift-sast/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/fadhilfathi/sift-sast/releases/tag/v0.1.0

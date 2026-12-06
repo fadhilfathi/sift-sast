@@ -5,21 +5,25 @@ span is redacted before it is attached to the bundle. Nothing here calls a
 model, and `tests/test_no_llm.py` enforces that at the module level, not just
 by convention.
 
-Scope, stated rather than hidden: this is a best-effort Python builder, not a
-whole-program analysis. Caller and callee resolution search the files under
-the repo root by name, which can both miss a dynamically-constructed call and
-occasionally match an unrelated same-named function elsewhere in the project.
-That imprecision is exactly why D6's completeness signal exists — a bundle
-built this way must say what it is unsure of, not present a guess as fact.
+Scope, stated rather than hidden: this is a best-effort AST builder over
+Python, JavaScript, TypeScript, and TSX, not a whole-program analysis. Caller
+and callee resolution search the project files under the repo root by name,
+which can both miss a dynamically-constructed call and occasionally match an
+unrelated same-named function elsewhere in the project. That imprecision is
+exactly why D6's completeness signal exists — a bundle built this way must say
+what it is unsure of, not present a guess as fact.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from tree_sitter import Node
+
 from sift.context import queries
-from sift.context.queries import CallExpr, FunctionDef
+from sift.context.queries import CallExpr, FunctionDef, LanguageName
 from sift.context.redact import redact_span
 from sift.ingest.fingerprint import FindingRef
 from sift.models.context import (
@@ -37,7 +41,7 @@ from sift.models.context import (
 )
 from sift.models.verdict import FileLineRef
 from sift.paths import UnsafePathError, read_text_full, resolve
-from sift.prefilter.classify import classify
+from sift.prefilter.classify import GENERATED_DIRS, VENDOR_DIRS, classify
 
 #: See decision D7 in docs/ARCHITECTURE.md. Direct caller, and one hop beyond
 #: it — deeper reachability reasoning is Reachability's targeted entrypoint
@@ -70,13 +74,99 @@ _ENTRYPOINT_DECORATORS: tuple[tuple[str, EntrypointKind], ...] = (
     ("app.cli.command", EntrypointKind.CLI_ARGUMENT),
     (".task(", EntrypointKind.QUEUE_CONSUMER),
     ("celery", EntrypointKind.QUEUE_CONSUMER),
+    # NestJS decorators
+    ("@Get(", EntrypointKind.HTTP_HANDLER),
+    ("@Post(", EntrypointKind.HTTP_HANDLER),
+    ("@Put(", EntrypointKind.HTTP_HANDLER),
+    ("@Delete(", EntrypointKind.HTTP_HANDLER),
+    ("@Patch(", EntrypointKind.HTTP_HANDLER),
+    ("@All(", EntrypointKind.HTTP_HANDLER),
+    ("@Options(", EntrypointKind.HTTP_HANDLER),
+    ("@Head(", EntrypointKind.HTTP_HANDLER),
+    ("@Sse(", EntrypointKind.HTTP_HANDLER),
+    ("@MessagePattern(", EntrypointKind.QUEUE_CONSUMER),
+    ("@EventPattern(", EntrypointKind.QUEUE_CONSUMER),
+    ("@GrpcMethod(", EntrypointKind.RPC_HANDLER),
+    ("@Cron(", EntrypointKind.SCHEDULED_JOB),
+    ("@Interval(", EntrypointKind.SCHEDULED_JOB),
+    ("@Timeout(", EntrypointKind.SCHEDULED_JOB),
 )
 
-#: Known-safe functions, matched by bare call name. `confirmed=True` is only
-#: ever set for one of these OR a project-defined function whose own body was
-#: actually read (see `_check_sanitizers`) — never for an unresolved name that
-#: merely looks like a sanitizer.
-_TRUSTED_SANITIZER_NAMES = frozenset({"quote", "escape", "quote_plus", "shlex_quote"})
+#: Known-safe Python functions, matched by bare call name. `confirmed=True` is
+#: only ever set for a known-trusted sanitizer OR a project-defined function
+#: whose own body was actually read (see `_check_sanitizers`) — never for an
+#: unresolved name that merely looks like a sanitizer.
+_PYTHON_TRUSTED_SANITIZER_NAMES = frozenset({"quote", "escape", "quote_plus", "shlex_quote"})
+
+_JS_TRUSTED_BARE_SANITIZERS = frozenset({"escapeHtml", "escapeHTML"})
+_VALIDATOR_METHODS = frozenset(
+    {
+        "escape",
+        "trim",
+        "ltrim",
+        "rtrim",
+        "stripLow",
+        "whitelist",
+        "blacklist",
+        "normalizeEmail",
+        "toInt",
+        "toFloat",
+        "toBoolean",
+        "toDate",
+        "isEmail",
+        "isURL",
+        "isUUID",
+        "isInt",
+        "isFloat",
+        "isNumeric",
+        "isAlphanumeric",
+        "isAlpha",
+        "isHexadecimal",
+        "isJWT",
+        "isJSON",
+        "isIP",
+        "isPort",
+        "isMACAddress",
+        "isSlug",
+        "isDecimal",
+        "isBoolean",
+        "isIn",
+        "matches",
+    }
+)
+_NON_ZOD_PARSE_CALLEES = frozenset(
+    {
+        "JSON.parse",
+        "Date.parse",
+        "Number.parseInt",
+        "Number.parseFloat",
+        "path.parse",
+        "url.parse",
+        "URL.parse",
+        "qs.parse",
+        "querystring.parse",
+        "cookie.parse",
+        "semver.parse",
+        "yaml.parse",
+        "YAML.parse",
+        "toml.parse",
+        "xml.parse",
+    }
+)
+
+_PYTHON_EXTENSIONS = frozenset({".py", ".pyi"})
+_JS_TS_EXTENSIONS = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx"})
+
+_JS_HTTP_ROUTE_METHODS = frozenset(
+    {"get", "post", "put", "delete", "patch", "all", "options", "head", "use"}
+)
+_JS_HTTP_RECEIVER_NAMES = frozenset({"app", "router", "fastify", "server", "route", "api", "http"})
+_JS_CLI_METHODS = frozenset({"action", "command"})
+_NEXT_APP_ROUTE_FILES = frozenset(
+    {"route.ts", "route.tsx", "route.js", "route.jsx", "route.mts", "route.mjs"}
+)
+_NEXT_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_SKIP_WALK_DIRS = VENDOR_DIRS | GENERATED_DIRS | {".git"}
 
 #: How many files the project scan will look at. Bounded so a caller search
 #: against an enormous checkout cannot become the slow stage; exceeding it is
@@ -94,29 +184,45 @@ class _Ctx:
     spans_used: int = 0
 
 
-def _project_python_files(repo_root: Path) -> list[Path]:
-    """Every .py file under the repo root, vendored/generated dirs skipped.
+def _ecosystem_extensions(language: LanguageName) -> frozenset[str]:
+    if language == "python":
+        return _PYTHON_EXTENSIONS
+    return _JS_TS_EXTENSIONS
+
+
+def _project_files(repo_root: Path, language: LanguageName) -> list[Path]:
+    """Every ecosystem source file under `repo_root`, vendored/generated skipped.
 
     Skipping them is a relevance and performance improvement, not a
     correctness requirement — classify() is already trusted for this in
-    Stage 1, so this reuses it rather than re-deriving the same rule.
+    Stage 1, so this reuses it rather than re-deriving the same rule, while
+    pruning known vendored/generated directories before walking them.
     """
-    files = []
-    for path in sorted(repo_root.rglob("*.py")):
-        try:
-            relative = path.relative_to(repo_root).as_posix()
-        except ValueError:  # pragma: no cover - rglob always yields children
-            continue
-        found = classify(relative)
-        if found.file_class.value in ("VENDORED", "GENERATED"):
-            continue
-        files.append(path)
-        if len(files) >= MAX_PROJECT_FILES:
-            break
+    exts = _ecosystem_extensions(language)
+    files: list[Path] = []
+    for root_dir, dirs, filenames in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _SKIP_WALK_DIRS)
+        base = Path(root_dir)
+        for name in sorted(filenames):
+            path = base / name
+            if path.suffix.lower() not in exts:
+                continue
+            try:
+                relative = path.relative_to(repo_root).as_posix()
+            except ValueError:  # pragma: no cover - os.walk yields children
+                continue
+            found = classify(relative)
+            if found.file_class.value in ("VENDORED", "GENERATED"):
+                continue
+            files.append(path)
+            if len(files) >= MAX_PROJECT_FILES:
+                return files
     return files
 
 
-def _make_span(ctx: _Ctx, path: str, source: bytes, fn: FunctionDef) -> CodeSpan:
+def _make_span(
+    ctx: _Ctx, path: str, source: bytes, fn: FunctionDef, language: LanguageName
+) -> CodeSpan:
     """A redacted CodeSpan for one function definition."""
     span = CodeSpan(
         path=path,
@@ -124,7 +230,7 @@ def _make_span(ctx: _Ctx, path: str, source: bytes, fn: FunctionDef) -> CodeSpan
         end_line=fn.end_line,
         source=source[fn.start_byte : fn.end_byte].decode("utf-8", errors="replace"),
         symbol=fn.name,
-        language="python",
+        language=language,
     )
     redacted, secrets = redact_span(span)
     ctx.redactions.extend(secrets)
@@ -140,12 +246,246 @@ def _entrypoint_kind(decorators: tuple[str, ...]) -> EntrypointKind | None:
     return None
 
 
+def _node_text(node: Node, source: bytes) -> str:
+    return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _function_ast_node(root: Node, fn: FunctionDef) -> Node | None:
+    """Recover the AST node for `fn` using its body span so decorators never skew it."""
+    body = root.descendant_for_byte_range(fn.body_start_byte, fn.end_byte)
+    if body is None:
+        return None
+    node = body.parent
+    while node is not None and node.type not in (
+        "function_declaration",
+        "generator_function_declaration",
+        "method_definition",
+        "arrow_function",
+        "function_expression",
+        "generator_function",
+    ):
+        node = node.parent
+    return node
+
+
+def _is_js_http_route_call(call_node: Node, source: bytes) -> EntrypointKind | None:
+    """Classify an Express/Fastify/CLI `call_expression` from its receiver and args."""
+    callee = call_node.child_by_field_name("function")
+    if callee is None or callee.type != "member_expression":
+        return None
+    prop_node = callee.child_by_field_name("property")
+    obj_node = callee.child_by_field_name("object")
+    if prop_node is None or obj_node is None:
+        return None
+    prop = _node_text(prop_node, source)
+    if prop in _JS_CLI_METHODS:
+        return EntrypointKind.CLI_ARGUMENT
+
+    args_node = call_node.child_by_field_name("arguments")
+    if args_node is None:
+        return None
+
+    if prop == "route":
+        # Fastify `fastify.route({ method, url, handler })` or Express `app.route('/x').get(...)`
+        for child in args_node.named_children:
+            if child.type == "object":
+                return EntrypointKind.HTTP_HANDLER
+        return None
+
+    if prop not in _JS_HTTP_ROUTE_METHODS:
+        return None
+
+    obj_tail = _node_text(obj_node, source).rsplit(".", 1)[-1].lower()
+    if obj_tail in _JS_HTTP_RECEIVER_NAMES:
+        return EntrypointKind.HTTP_HANDLER
+
+    if obj_node.type == "call_expression":
+        # e.g. app.route("/users").get(handler)
+        inner_fn = obj_node.child_by_field_name("function")
+        if inner_fn is not None and _node_text(inner_fn, source).endswith(".route"):
+            return EntrypointKind.HTTP_HANDLER
+
+    first_arg = args_node.named_children[0] if args_node.named_children else None
+    if first_arg is not None and first_arg.type in ("string", "template_string"):
+        arg_text = _node_text(first_arg, source).strip("\"'`")
+        if arg_text.startswith("/"):
+            return EntrypointKind.HTTP_HANDLER
+    return None
+
+
+def _inline_js_callback_entrypoint(fn_node: Node, source: bytes) -> EntrypointKind | None:
+    """Detect Express/Fastify/CLI inline callback entrypoints (`app.get('/x', fn)`)."""
+    cur: Node | None = fn_node.parent
+    in_handler_pair = False
+    while cur is not None:
+        if cur.type == "pair":
+            key = cur.child_by_field_name("key")
+            if key is not None and _node_text(key, source) in ("handler", "preHandler"):
+                in_handler_pair = True
+            cur = cur.parent
+            continue
+        if cur.type in ("object", "arguments"):
+            cur = cur.parent
+            continue
+        if cur.type == "call_expression":
+            kind = _is_js_http_route_call(cur, source)
+            if kind is None:
+                return None
+            # For `.route({...})`, require the callback to live on `handler`/`preHandler`.
+            callee = cur.child_by_field_name("function")
+            prop = callee.child_by_field_name("property") if callee is not None else None
+            if prop is not None and _node_text(prop, source) == "route" and not in_handler_pair:
+                return None
+            return kind
+        break
+    return None
+
+
+def _call_references_handler(call_node: Node, name: str, source: bytes) -> bool:
+    """True if `name` is passed as a callback identifier/property in `call_node`."""
+    args_node = call_node.child_by_field_name("arguments")
+    if args_node is None:
+        return False
+    for arg in args_node.named_children:
+        if arg.type == "identifier" and _node_text(arg, source) == name:
+            return True
+        if arg.type == "member_expression":
+            prop = arg.child_by_field_name("property")
+            if prop is not None and _node_text(prop, source) == name:
+                return True
+        if arg.type == "object":
+            for pair in arg.named_children:
+                if pair.type != "pair":
+                    continue
+                key = pair.child_by_field_name("key")
+                val = pair.child_by_field_name("value")
+                if (
+                    key is not None
+                    and val is not None
+                    and _node_text(key, source)
+                    in (
+                        "handler",
+                        "preHandler",
+                    )
+                ):
+                    if val.type == "identifier" and _node_text(val, source) == name:
+                        return True
+                    if val.type == "member_expression":
+                        prop = val.child_by_field_name("property")
+                        if prop is not None and _node_text(prop, source) == name:
+                            return True
+    return False
+
+
+def _walk_route_registrations(root: Node, name: str, source: bytes) -> EntrypointKind | None:
+    """Search one syntax tree for route/CLI calls referencing `name` as a handler."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "call_expression":
+            kind = _is_js_http_route_call(node, source)
+            if kind is not None and _call_references_handler(node, name, source):
+                return kind
+        stack.extend(node.children)
+    return None
+
+
+def _is_exported_js_node(fn_node: Node) -> tuple[bool, bool]:
+    """Return `(is_exported, is_default_export)` for a JS/TS function node."""
+    cur: Node | None = fn_node.parent
+    while cur is not None and cur.type in (
+        "variable_declarator",
+        "lexical_declaration",
+        "variable_declaration",
+    ):
+        cur = cur.parent
+    if cur is not None and cur.type == "export_statement":
+        has_default = any(child.type == "default" for child in cur.children)
+        return True, has_default
+    if fn_node.parent is not None and fn_node.parent.type == "assignment_expression":
+        left = fn_node.parent.child_by_field_name("left")
+        if left is not None and left.type == "member_expression":
+            return True, left.text == b"module.exports"
+    return False, False
+
+
+def _next_js_entrypoint(
+    fn: FunctionDef, fn_node: Node, relative_path: str
+) -> EntrypointKind | None:
+    norm = relative_path.replace("\\", "/").lstrip("./")
+    basename = norm.rsplit("/", 1)[-1]
+    is_exported, is_default = _is_exported_js_node(fn_node)
+    if not is_exported:
+        return None
+    if basename in _NEXT_APP_ROUTE_FILES and fn.name in _NEXT_HTTP_METHODS:
+        return EntrypointKind.HTTP_HANDLER
+    if "/pages/api/" in f"/{norm}" and (is_default or fn.name == "handler"):
+        return EntrypointKind.HTTP_HANDLER
+    if fn.name == "getServerSideProps":
+        return EntrypointKind.HTTP_HANDLER
+    return None
+
+
+def _uses_process_argv(fn_node: Node, source: bytes) -> bool:
+    stack = [fn_node]
+    while stack:
+        node = stack.pop()
+        if node.type == "member_expression" and _node_text(node, source) == "process.argv":
+            return True
+        stack.extend(node.children)
+    return False
+
+
+def _detect_entrypoint(
+    fn: FunctionDef,
+    root: Node,
+    source: bytes,
+    relative_path: str,
+    language: LanguageName,
+    files: list[Path],
+) -> EntrypointKind | None:
+    """Detect framework entrypoints for Python (decorators) and JS/TS/TSX."""
+    if deco_kind := _entrypoint_kind(fn.decorators):
+        return deco_kind
+    if language == "python":
+        return None
+
+    fn_node = _function_ast_node(root, fn)
+    if fn_node is None:
+        return None
+
+    if inline_kind := _inline_js_callback_entrypoint(fn_node, source):
+        return inline_kind
+    if next_kind := _next_js_entrypoint(fn, fn_node, relative_path):
+        return next_kind
+    if _uses_process_argv(fn_node, source):
+        return EntrypointKind.CLI_ARGUMENT
+
+    if fn.name != "<anonymous>":
+        if same_file := _walk_route_registrations(root, fn.name, source):
+            return same_file
+        for file_path in files:
+            file_lang = queries.language_for_path(file_path)
+            if file_lang is None or file_lang == "python":
+                continue
+            text = read_text_full(file_path)
+            if text is None or fn.name not in text:
+                continue
+            other_src = text.encode("utf-8")
+            other_root = queries.parse(other_src, file_lang)
+            if hit := _walk_route_registrations(other_root, fn.name, other_src):
+                return hit
+    return None
+
+
 @dataclass(frozen=True)
 class _CallerHit:
     path: str
     source: bytes
+    root: Node
     fn: FunctionDef
     call_line: int
+    language: LanguageName
 
 
 def _find_callers(name: str, files: list[Path], repo_root: Path) -> list[_CallerHit]:
@@ -154,23 +494,33 @@ def _find_callers(name: str, files: list[Path], repo_root: Path) -> list[_Caller
     Deterministic file and byte order, never a random sample — see D7 on why
     that matters for reproducibility across identical runs.
     """
+    if name == "<anonymous>":
+        return []
     hits: dict[tuple[str, int, int], _CallerHit] = {}
     for file_path in files:
+        file_lang = queries.language_for_path(file_path)
+        if file_lang is None:
+            continue
         text = read_text_full(file_path)
         if text is None:
             continue
         source = text.encode("utf-8")
-        root = queries.parse(source)
+        root = queries.parse(source, file_lang)
         relative = file_path.relative_to(repo_root).as_posix()
-        calls = [c for c in queries.iter_calls(root, source) if c.name == name]
+        calls = [c for c in queries.iter_calls(root, source, file_lang) if c.name == name]
         for call in calls:
-            enclosing = queries.enclosing_function(root, source, call.start_line)
+            enclosing = queries.enclosing_function(root, source, call.start_line, file_lang)
             if enclosing is None or enclosing.name == name:
                 continue  # a call to itself (recursion) is not a distinct caller
             key = (relative, enclosing.start_byte, enclosing.end_byte)
             if key not in hits:
                 hits[key] = _CallerHit(
-                    path=relative, source=source, fn=enclosing, call_line=call.start_line
+                    path=relative,
+                    source=source,
+                    root=root,
+                    fn=enclosing,
+                    call_line=call.start_line,
+                    language=file_lang,
                 )
     return sorted(hits.values(), key=lambda h: (h.path, h.fn.start_byte))
 
@@ -228,10 +578,10 @@ def _walk_callers(
             )
             break
 
-        span = _make_span(ctx, hit.path, hit.source, hit.fn)
+        span = _make_span(ctx, hit.path, hit.source, hit.fn, hit.language)
         call_sites.append(CallSite(caller=span, call_line=hit.call_line, hops_from_finding=hop))
 
-        found_kind = _entrypoint_kind(hit.fn.decorators)
+        found_kind = _detect_entrypoint(hit.fn, hit.root, hit.source, hit.path, hit.language, files)
         if found_kind is not None and entrypoint_kind is None:
             entrypoint_kind = found_kind
             entrypoint_span = span
@@ -248,27 +598,74 @@ def _walk_callers(
     return call_sites, search, entrypoint_kind, entrypoint_span
 
 
+def _is_trusted_js_sanitizer(call: CallExpr, imported_modules: set[str]) -> bool:
+    """Recognize known-safe JS/TS sanitizers (`DOMPurify`, `escapeHtml`, `validator`, `zod`)."""
+    q = call.qualified_name or call.name
+    q_lower = q.lower()
+    if q_lower == "dompurify.sanitize":
+        return True
+    if call.name == "sanitize" and bool(imported_modules & {"dompurify", "isomorphic-dompurify"}):
+        return True
+    if call.name in _JS_TRUSTED_BARE_SANITIZERS:
+        return True
+    if q.startswith("validator.") and call.name in _VALIDATOR_METHODS:
+        return True
+    if q == "z.parse" or (q.startswith("z.") and call.name in ("parse", "safeParse")):
+        return True
+    if "zod" in imported_modules:
+        if call.name == "safeParse":
+            return True
+        if call.name == "parse" and q not in _NON_ZOD_PARSE_CALLEES:
+            return True
+    return False
+
+
 def _check_sanitizers(
-    ctx: _Ctx, callees: list[CallExpr], files: list[Path], path: str
+    ctx: _Ctx,
+    callees: list[CallExpr],
+    files: list[Path],
+    path: str,
+    language: LanguageName,
+    imported_modules: set[str],
 ) -> list[SanitizerCall]:
     """Best-effort: a call named like a sanitizer, confirmed only if resolved.
 
     `confirmed=True` only for a fixed, small set of well-known trusted
-    functions matched by bare name, or a project-defined function whose body
-    was actually read. A name that merely looks like a sanitizer — matched by
-    neither path — stays `confirmed=False`: visible, not trusted.
+    functions/libraries, or a project-defined function whose body was actually
+    read. A name that merely looks like a sanitizer — matched by neither path —
+    stays `confirmed=False`: visible, not trusted.
     """
     sanitizers = []
     for call in callees:
         location = FileLineRef(path=path, line=call.start_line)
-        if call.name in _TRUSTED_SANITIZER_NAMES:
-            sanitizers.append(SanitizerCall(name=call.name, location=location, confirmed=True))
-            continue
+        if language == "python":
+            if call.name in _PYTHON_TRUSTED_SANITIZER_NAMES:
+                sanitizers.append(SanitizerCall(name=call.name, location=location, confirmed=True))
+                continue
+        else:
+            if _is_trusted_js_sanitizer(call, imported_modules):
+                sanitizers.append(
+                    SanitizerCall(
+                        name=call.qualified_name or call.name,
+                        location=location,
+                        confirmed=True,
+                    )
+                )
+                continue
+
         resolved = _resolve_definition(ctx, call.name, files)
         if resolved is not None:
             sanitizers.append(
                 SanitizerCall(
                     name=call.name, location=location, definition=resolved, confirmed=True
+                )
+            )
+        elif language != "python" and call.name == "safeParse":
+            sanitizers.append(
+                SanitizerCall(
+                    name=call.qualified_name or call.name,
+                    location=location,
+                    confirmed=False,
                 )
             )
     return sanitizers
@@ -277,15 +674,18 @@ def _check_sanitizers(
 def _resolve_definition(ctx: _Ctx, name: str, files: list[Path]) -> CodeSpan | None:
     """The first project-defined function named `name`, if any file defines one."""
     for file_path in files:
+        file_lang = queries.language_for_path(file_path)
+        if file_lang is None:
+            continue
         text = read_text_full(file_path)
         if text is None:
             continue
         source = text.encode("utf-8")
-        root = queries.parse(source)
-        for fn in queries.iter_functions(root, source):
+        root = queries.parse(source, file_lang)
+        for fn in queries.iter_functions(root, source, file_lang):
             if fn.name == name:
                 relative = file_path.relative_to(ctx.repo_root).as_posix()
-                return _make_span(ctx, relative, source, fn)
+                return _make_span(ctx, relative, source, fn, file_lang)
     return None
 
 
@@ -339,12 +739,24 @@ def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
             completeness_reasons=sorted(ctx.reasons),
         )
 
-    source = text.encode("utf-8")
-    root = queries.parse(source)
-    relative_path = finding.uri
-    imports = [i.text for i in queries.iter_imports(root, source)]
+    language = queries.language_for_path(finding.uri)
+    if language is None:
+        ctx.reasons.add(CompletenessReason.ENCLOSING_FUNCTION_UNRESOLVED)
+        return ContextBundle(
+            **base_kwargs,
+            file_class=file_class,
+            completeness=completeness_from(ctx.reasons, externally_reachable=None),
+            completeness_reasons=sorted(ctx.reasons),
+        )
 
-    enclosing_fn = queries.enclosing_function(root, source, flagged.line)
+    source = text.encode("utf-8")
+    root = queries.parse(source, language)
+    relative_path = finding.uri
+    parsed_imports = queries.iter_imports(root, source, language)
+    imports = [i.text for i in parsed_imports]
+    imported_modules = {i.module for i in parsed_imports if i.module}
+
+    enclosing_fn = queries.enclosing_function(root, source, flagged.line, language)
     if enclosing_fn is None:
         ctx.reasons.add(CompletenessReason.ENCLOSING_FUNCTION_UNRESOLVED)
         return ContextBundle(
@@ -355,14 +767,14 @@ def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
             completeness_reasons=sorted(ctx.reasons),
         )
 
-    enclosing_span = _make_span(ctx, relative_path, source, enclosing_fn)
+    enclosing_span = _make_span(ctx, relative_path, source, enclosing_fn, language)
 
     body_node = root.descendant_for_byte_range(enclosing_fn.body_start_byte, enclosing_fn.end_byte)
-    callees = queries.iter_calls(body_node, source) if body_node is not None else []
-    if any(c.name in queries.DYNAMIC_CALL_NAMES for c in callees):
+    callees = queries.iter_calls(body_node, source, language) if body_node is not None else []
+    if any(c.name in queries.dynamic_call_names(language) for c in callees):
         ctx.reasons.add(CompletenessReason.DYNAMIC_DISPATCH)
 
-    files = _project_python_files(repo_root)
+    files = _project_files(repo_root, language)
 
     called_definitions: list[CodeSpan] = []
     for callee_name in dict.fromkeys(c.name for c in callees):  # de-duplicated, order preserved
@@ -370,7 +782,7 @@ def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
         if defn is not None:
             called_definitions.append(defn)
 
-    sanitizers = _check_sanitizers(ctx, callees, files, relative_path)
+    sanitizers = _check_sanitizers(ctx, callees, files, relative_path, language, imported_modules)
 
     exclude_key = (relative_path, enclosing_fn.start_byte, enclosing_fn.end_byte)
     call_sites, caller_search, entry_kind, entry_span = _walk_callers(
@@ -378,16 +790,15 @@ def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
     )
 
     if entry_kind is None:
-        entry_kind = _entrypoint_kind(enclosing_fn.decorators)
+        entry_kind = _detect_entrypoint(enclosing_fn, root, source, relative_path, language, files)
         if entry_kind is not None:
             entry_span = enclosing_span
 
-    # True when a decorator-recognized entrypoint was found on the path;
-    # otherwise None, never False. A function with zero callers found in the
-    # scanned project might still be imported and called from outside that
-    # scan entirely, so absence of a caller cannot be turned into proof of
-    # unreachability - only a positive entrypoint match can be a positive
-    # answer here.
+    # True when an entrypoint was found on the path; otherwise None, never False.
+    # A function with zero callers found in the scanned project might still be
+    # imported and called from outside that scan entirely, so absence of a caller
+    # cannot be turned into proof of unreachability - only a positive entrypoint
+    # match can be a positive answer here.
     externally_reachable = True if entry_kind is not None else None
 
     reachability = Reachability(
