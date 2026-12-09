@@ -33,6 +33,7 @@ from sift.models.context import (
     CompletenessReason,
     ContextBundle,
     EntrypointKind,
+    FileClass,
     Reachability,
     RedactedSecret,
     SanitizerCall,
@@ -220,6 +221,13 @@ def _project_files(repo_root: Path, language: LanguageName) -> list[Path]:
     return files
 
 
+def _redact_span(ctx: _Ctx, span: CodeSpan) -> CodeSpan:
+    """Redact secrets from `span` and record any redactions on `ctx`."""
+    redacted, secrets = redact_span(span)
+    ctx.redactions.extend(secrets)
+    return redacted
+
+
 def _make_span(
     ctx: _Ctx, path: str, source: bytes, fn: FunctionDef, language: LanguageName
 ) -> CodeSpan:
@@ -232,10 +240,35 @@ def _make_span(
         symbol=fn.name,
         language=language,
     )
-    redacted, secrets = redact_span(span)
-    ctx.redactions.extend(secrets)
     ctx.spans_used += 1
-    return redacted
+    return _redact_span(ctx, span)
+
+
+def _make_module_span(
+    ctx: _Ctx, path: str, text: str, line: int, language: LanguageName
+) -> CodeSpan | None:
+    """A bounded, redacted module-scope CodeSpan centered on `line`."""
+    lines = text.splitlines()
+    total_lines = len(lines)
+    if total_lines == 0 or line < 1 or line > total_lines:
+        return None
+    if total_lines <= SPAN_BUDGET:
+        start_line, end_line = 1, total_lines
+    else:
+        half = SPAN_BUDGET // 2
+        start_line = max(1, line - half)
+        end_line = min(total_lines, start_line + SPAN_BUDGET - 1)
+        if end_line == total_lines:
+            start_line = max(1, end_line - SPAN_BUDGET + 1)
+    span = CodeSpan(
+        path=path,
+        start_line=start_line,
+        end_line=end_line,
+        source="\n".join(lines[start_line - 1 : end_line]),
+        symbol="<module>",
+        language=language,
+    )
+    return _redact_span(ctx, span)
 
 
 def _entrypoint_kind(decorators: tuple[str, ...]) -> EntrypointKind | None:
@@ -478,6 +511,29 @@ def _detect_entrypoint(
     return None
 
 
+def _detect_module_entrypoint(
+    root: Node, source: bytes, flagged_line: int, start_line: int, end_line: int
+) -> EntrypointKind | None:
+    """Detect JS/TS module-scope entrypoints (route/CLI calls or `process.argv`)."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        node_start = node.start_point[0] + 1
+        node_end = node.end_point[0] + 1
+        if node_end < start_line or node_start > end_line:
+            continue
+        if (
+            node.type == "call_expression"
+            and node_start <= flagged_line <= node_end
+            and (kind := _is_js_http_route_call(node, source)) is not None
+        ):
+            return kind
+        if node.type == "member_expression" and _node_text(node, source) == "process.argv":
+            return EntrypointKind.CLI_ARGUMENT
+        stack.extend(node.children)
+    return None
+
+
 @dataclass(frozen=True)
 class _CallerHit:
     path: str
@@ -689,6 +745,66 @@ def _resolve_definition(ctx: _Ctx, name: str, files: list[Path]) -> CodeSpan | N
     return None
 
 
+def _build_module_scope_bundle(
+    ctx: _Ctx,
+    *,
+    finding: FindingRef,
+    flagged: FileLineRef,
+    file_class: FileClass,
+    imports: list[str],
+    imported_modules: set[str],
+    root: Node,
+    source: bytes,
+    module_span: CodeSpan,
+    language: LanguageName,
+) -> ContextBundle:
+    """Assemble a ContextBundle for a JS/TS/TSX finding at module scope."""
+    callees = [
+        c
+        for c in queries.iter_calls(root, source, language)
+        if module_span.start_line <= c.start_line <= module_span.end_line
+    ]
+    if any(c.name in queries.dynamic_call_names(language) for c in callees):
+        ctx.reasons.add(CompletenessReason.DYNAMIC_DISPATCH)
+
+    files = _project_files(ctx.repo_root, language)
+    called_definitions = [
+        defn
+        for callee_name in dict.fromkeys(c.name for c in callees)
+        if (defn := _resolve_definition(ctx, callee_name, files)) is not None
+    ]
+    sanitizers = _check_sanitizers(ctx, callees, files, flagged.path, language, imported_modules)
+    entry_kind = _detect_module_entrypoint(
+        root, source, flagged.line, module_span.start_line, module_span.end_line
+    )
+    externally_reachable = True if entry_kind is not None else None
+    reachability = Reachability(
+        entrypoint_kind=entry_kind or EntrypointKind.UNKNOWN,
+        entrypoint=module_span if entry_kind is not None else None,
+        path_from_entrypoint=[],
+        externally_reachable=externally_reachable,
+        notes=["module-scope finding outside any enclosing function"],
+    )
+    reasons = set(ctx.reasons)
+    return ContextBundle(
+        correlation_id=finding.correlation_id,
+        rule_id=finding.rule_id or "",
+        message="",
+        flagged=flagged,
+        enclosing_function=module_span,
+        callers=[],
+        caller_search=CallerSearch(hop_limit=HOP_LIMIT, span_budget=SPAN_BUDGET),
+        called_definitions=called_definitions,
+        file_class=file_class,
+        imports=imports,
+        sanitizers=sanitizers,
+        reachability=reachability,
+        redactions=ctx.redactions,
+        completeness=completeness_from(reasons, externally_reachable=externally_reachable),
+        completeness_reasons=sorted(reasons),
+    )
+
+
 def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
     """Assemble a `ContextBundle` for one finding. Never raises on bad input.
 
@@ -758,6 +874,24 @@ def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
 
     enclosing_fn = queries.enclosing_function(root, source, flagged.line, language)
     if enclosing_fn is None:
+        module_span = (
+            _make_module_span(ctx, relative_path, text, flagged.line, language)
+            if language != "python"
+            else None
+        )
+        if module_span is not None:
+            return _build_module_scope_bundle(
+                ctx,
+                finding=finding,
+                flagged=flagged,
+                file_class=file_class,
+                imports=imports,
+                imported_modules=imported_modules,
+                root=root,
+                source=source,
+                module_span=module_span,
+                language=language,
+            )
         ctx.reasons.add(CompletenessReason.ENCLOSING_FUNCTION_UNRESOLVED)
         return ContextBundle(
             **base_kwargs,

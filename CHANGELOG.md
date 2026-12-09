@@ -7,6 +7,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- **JS/TS module-scope context fallback** (`sift.context.builder`):
+  - When `enclosing_function()` returns `None` for `.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.mts`/`.cts`/`.tsx` findings, `build_context_bundle()` now extracts a bounded module-scope `CodeSpan` (`symbol="<module>"`) centered around the finding line and capped to `SPAN_BUDGET` (20 lines).
+  - Preserves file imports, module-scope sanitizer detection (`DOMPurify`, `escapeHtml`, `validator`, `zod`, and project-defined callees), dynamic-dispatch detection (`eval`, `Function`), secret redaction, and JS/TS module-scope entrypoint detection (`app.use(...)` / route/CLI calls and `process.argv`).
+  - Grades completeness conservatively via `completeness_from()` (remains `INSUFFICIENT` on `DYNAMIC_DISPATCH` or empty/out-of-range files; `externally_reachable` stays `None` unless an entrypoint is positively detected).
+  - Added unit tests in `tests/test_context_builder_js_ts.py` covering module-scope entrypoints, bounded span windows, sanitizers, secret redaction, dynamic dispatch, and empty-file fallback.
+
+### Changed
+
+- Bumped `.github/workflows/why-red.yml` to `fadhilfathi/why-red@275c96574523be3c553f987c343da6c165656d8e # v1.1.0`.
+- Ran `uv run python evals/measure_triability.py` without local pinned target repo checkouts: `0 / 103 (0.0%)` triable (`52` `javascript_source_no_repo_checkout`, `28` `unsupported_language_source`, `23` `python_source_no_repo_checkout`); re-run against the four pinned checkouts is pending a connected checkout environment.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
