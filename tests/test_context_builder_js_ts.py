@@ -183,3 +183,100 @@ def test_js_ts_build_context_bundle_never_opens_a_socket(
     bundle = build_context_bundle(make_finding("src/sanitizers.ts", 9), PROJECT)
     assert bundle.enclosing_function is not None
     assert bundle.enclosing_function.language == "typescript"
+
+
+# ------------------------------------------------------------ module-scope fallback
+
+
+def test_js_module_scope_app_use_preserves_imports_and_http_entrypoint(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.js").write_text(
+        "\n".join(
+            [
+                "const express = require('express');",
+                "const session = require('cookie-session');",
+                "const app = express();",
+                "app.use(session({ secret: 'dev-only' }));",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle = build_context_bundle(make_finding("src/app.js", 4), tmp_path)
+    assert bundle.completeness is ContextCompleteness.COMPLETE
+    assert bundle.completeness_reasons == []
+    assert bundle.enclosing_function is not None
+    assert bundle.enclosing_function.symbol == "<module>"
+    assert bundle.enclosing_function.language == "javascript"
+    assert "app.use(session(" in bundle.enclosing_function.source
+    assert any("express" in imp for imp in bundle.imports)
+    assert bundle.reachability.entrypoint_kind is EntrypointKind.HTTP_HANDLER
+    assert bundle.reachability.externally_reachable is True
+
+
+def test_ts_module_scope_span_is_bounded_to_span_budget(tmp_path: Path) -> None:
+    from sift.context.builder import SPAN_BUDGET
+
+    (tmp_path / "src").mkdir()
+    lines = [f"const item{i} = {i};" for i in range(1, 51)]
+    (tmp_path / "src" / "config.ts").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    mid_bundle = build_context_bundle(make_finding("src/config.ts", 25), tmp_path)
+    assert mid_bundle.enclosing_function is not None
+    assert mid_bundle.enclosing_function.symbol == "<module>"
+    assert mid_bundle.enclosing_function.language == "typescript"
+    span_len = mid_bundle.enclosing_function.end_line - mid_bundle.enclosing_function.start_line + 1
+    assert span_len == SPAN_BUDGET
+    assert mid_bundle.enclosing_function.start_line <= 25 <= mid_bundle.enclosing_function.end_line
+    assert mid_bundle.reachability.externally_reachable is None
+    assert mid_bundle.completeness is ContextCompleteness.COMPLETE
+
+    tail_bundle = build_context_bundle(make_finding("src/config.ts", 50), tmp_path)
+    assert tail_bundle.enclosing_function is not None
+    assert tail_bundle.enclosing_function.end_line == 50
+    assert (
+        tail_bundle.enclosing_function.end_line - tail_bundle.enclosing_function.start_line + 1
+        == SPAN_BUDGET
+    )
+
+
+def test_tsx_module_scope_preserves_sanitizers_and_redacts_secrets(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "init.tsx").write_text(
+        "\n".join(
+            [
+                "import DOMPurify from 'dompurify';",
+                "const key = 'AKIAIOSFODNN7EXAMPLE';",
+                "const safeHtml = DOMPurify.sanitize(rawInput);",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle = build_context_bundle(make_finding("src/init.tsx", 3), tmp_path)
+    assert bundle.enclosing_function is not None
+    assert bundle.enclosing_function.language == "tsx"
+    assert bundle.enclosing_function.symbol == "<module>"
+    assert "AKIA" not in bundle.enclosing_function.source
+    assert len(bundle.redactions) == 1
+    confirmed = {s.name for s in bundle.sanitizers if s.confirmed}
+    assert "DOMPurify.sanitize" in confirmed
+
+
+def test_js_module_scope_dynamic_dispatch_is_insufficient(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "dyn.mjs").write_text("eval(userInput);\n", encoding="utf-8")
+    bundle = build_context_bundle(make_finding("src/dyn.mjs", 1), tmp_path)
+    assert bundle.enclosing_function is not None
+    assert bundle.enclosing_function.symbol == "<module>"
+    assert CompletenessReason.DYNAMIC_DISPATCH in bundle.completeness_reasons
+    assert bundle.completeness is ContextCompleteness.INSUFFICIENT
+
+
+def test_js_empty_file_remains_enclosing_function_unresolved(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "empty.js").write_text("", encoding="utf-8")
+    bundle = build_context_bundle(make_finding("src/empty.js", 1), tmp_path)
+    assert bundle.enclosing_function is None
+    assert CompletenessReason.ENCLOSING_FUNCTION_UNRESOLVED in bundle.completeness_reasons
+    assert bundle.completeness is ContextCompleteness.INSUFFICIENT

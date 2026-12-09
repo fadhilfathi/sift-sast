@@ -358,6 +358,7 @@ corpus/builder mismatch, not a capability finding, that recurs until closed.
       - `python_file_class_test`: **16 / 103 (15.5%)** (adjudicable `TEST` findings)
       - `python_dynamic_dispatch`: **4 / 103 (3.9%)**
       - `javascript_caller_search_refused`: **1 / 103 (1.0%)** (`examples/route-map/index.js:37`, `get` exceeded direct-caller refuse threshold)
+- [x] JS/TS module-scope context fallback (`v0.3.0`): bounded `CodeSpan` (`symbol="<module>"`, capped to `SPAN_BUDGET`) when `enclosing_function()` returns `None` for JS/TS/TSX findings, preserving imports, sanitizers, redaction, and module-scope entrypoint detection (`evals/measure_triability.py` run without local repo checkouts: `0 / 103` triable, `52` `javascript_source_no_repo_checkout`, `28` `unsupported_language_source`, `23` `python_source_no_repo_checkout`; checkout-backed re-measurement pending)
 - [ ] Add JS/TS eval dataset entries (`evals/dataset/`) covering true and false
       positives — a language is not fully "supported" for verdict accuracy until
       it has eval coverage, per `CONTRIBUTING.md`
