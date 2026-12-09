@@ -6,7 +6,7 @@ model, and `tests/test_no_llm.py` enforces that at the module level, not just
 by convention.
 
 Scope, stated rather than hidden: this is a best-effort AST builder over
-Python, JavaScript, TypeScript, and TSX, not a whole-program analysis. Caller
+Python, JavaScript, TypeScript, TSX, Go, and Java, not a whole-program analysis. Caller
 and callee resolution search the project files under the repo root by name,
 which can both miss a dynamically-constructed call and occasionally match an
 unrelated same-named function elsewhere in the project. That imprecision is
@@ -157,6 +157,54 @@ _NON_ZOD_PARSE_CALLEES = frozenset(
 
 _PYTHON_EXTENSIONS = frozenset({".py", ".pyi"})
 _JS_TS_EXTENSIONS = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx"})
+_GO_EXTENSIONS = frozenset({".go"})
+_JAVA_EXTENSIONS = frozenset({".java"})
+
+_GO_HTTP_ALWAYS_METHODS = frozenset({"HandleFunc", "Handle"})
+_GO_HTTP_UPPER_METHODS = frozenset(
+    {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "Any"}
+)
+_GO_HTTP_LOWER_METHODS = frozenset({"Get", "Post", "Put", "Delete", "Patch", "Use"})
+_GO_HTTP_RECEIVER_NAMES = frozenset(
+    {"r", "router", "mux", "gin", "engine", "group", "api", "v1", "v2", "e", "app", "chi", "http"}
+)
+_GO_TRUSTED_SANITIZERS = frozenset(
+    {
+        "html.EscapeString",
+        "url.QueryEscape",
+        "url.PathEscape",
+        "filepath.Clean",
+        "template.HTMLEscapeString",
+        "template.JSEscapeString",
+    }
+)
+
+_JAVA_HTTP_ANNOTATIONS = frozenset(
+    {
+        "GetMapping",
+        "PostMapping",
+        "PutMapping",
+        "DeleteMapping",
+        "PatchMapping",
+        "RequestMapping",
+        "GET",
+        "POST",
+        "PUT",
+        "DELETE",
+        "PATCH",
+        "HEAD",
+        "OPTIONS",
+        "Path",
+    }
+)
+_JAVA_QUEUE_ANNOTATIONS = frozenset(
+    {"KafkaListener", "RabbitListener", "JmsListener", "SqsListener"}
+)
+_JAVA_SCHEDULED_ANNOTATIONS = frozenset({"Scheduled"})
+_JAVA_RPC_ANNOTATIONS = frozenset({"PayloadRoot", "SoapAction"})
+_JAVA_SERVLET_METHODS = frozenset(
+    {"doGet", "doPost", "doPut", "doDelete", "doHead", "doOptions", "doTrace", "service"}
+)
 
 _JS_HTTP_ROUTE_METHODS = frozenset(
     {"get", "post", "put", "delete", "patch", "all", "options", "head", "use"}
@@ -167,7 +215,7 @@ _NEXT_APP_ROUTE_FILES = frozenset(
     {"route.ts", "route.tsx", "route.js", "route.jsx", "route.mts", "route.mjs"}
 )
 _NEXT_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
-_SKIP_WALK_DIRS = VENDOR_DIRS | GENERATED_DIRS | {".git"}
+_SKIP_WALK_DIRS = VENDOR_DIRS | GENERATED_DIRS | {".git", ".gradle"}
 
 #: How many files the project scan will look at. Bounded so a caller search
 #: against an enormous checkout cannot become the slow stage; exceeding it is
@@ -188,6 +236,10 @@ class _Ctx:
 def _ecosystem_extensions(language: LanguageName) -> frozenset[str]:
     if language == "python":
         return _PYTHON_EXTENSIONS
+    if language == "go":
+        return _GO_EXTENSIONS
+    if language == "java":
+        return _JAVA_EXTENSIONS
     return _JS_TS_EXTENSIONS
 
 
@@ -296,6 +348,11 @@ def _function_ast_node(root: Node, fn: FunctionDef) -> Node | None:
         "arrow_function",
         "function_expression",
         "generator_function",
+        "method_declaration",
+        "func_literal",
+        "constructor_declaration",
+        "compact_constructor_declaration",
+        "lambda_expression",
     ):
         node = node.parent
     return node
@@ -469,6 +526,191 @@ def _uses_process_argv(fn_node: Node, source: bytes) -> bool:
     return False
 
 
+def _is_go_http_route_call(call_node: Node, source: bytes) -> EntrypointKind | None:
+    """Classify a Go `net/http`, `gorilla/mux`, `gin`, `chi`, or `echo` route call."""
+    callee = call_node.child_by_field_name("function")
+    if callee is None or callee.type != "selector_expression":
+        return None
+    field_node = callee.child_by_field_name("field")
+    obj_node = callee.child_by_field_name("object")
+    if field_node is None or obj_node is None:
+        return None
+    method = _node_text(field_node, source)
+    if method in _GO_HTTP_ALWAYS_METHODS:
+        return EntrypointKind.HTTP_HANDLER
+    if method not in _GO_HTTP_UPPER_METHODS and method not in _GO_HTTP_LOWER_METHODS:
+        return None
+
+    obj_tail = _node_text(obj_node, source).rsplit(".", 1)[-1].lower()
+    if obj_tail in _GO_HTTP_RECEIVER_NAMES:
+        return EntrypointKind.HTTP_HANDLER
+
+    args_node = call_node.child_by_field_name("arguments")
+    if args_node is None or not args_node.named_children:
+        return None
+    first_arg = args_node.named_children[0]
+    if first_arg.type in ("interpreted_string_literal", "raw_string_literal"):
+        arg_text = _node_text(first_arg, source).strip('"`')
+        if arg_text.startswith("/"):
+            return EntrypointKind.HTTP_HANDLER
+    return None
+
+
+def _go_signature_entrypoint(fn_node: Node, source: bytes) -> EntrypointKind | None:
+    """Detect Go HTTP handler signatures (`http.ResponseWriter`+`*http.Request`, `*gin.Context`)."""
+    params = fn_node.child_by_field_name("parameters")
+    if params is None:
+        return None
+    params_text = _node_text(params, source)
+    if "http.ResponseWriter" in params_text and "http.Request" in params_text:
+        return EntrypointKind.HTTP_HANDLER
+    if any(ctx in params_text for ctx in ("gin.Context", "echo.Context", "fiber.Ctx")):
+        return EntrypointKind.HTTP_HANDLER
+    return None
+
+
+def _go_call_references_handler(call_node: Node, name: str, source: bytes) -> bool:
+    """True if `name` is passed as a handler argument in a Go route registration call."""
+    args_node = call_node.child_by_field_name("arguments")
+    if args_node is None:
+        return False
+    for arg in args_node.named_children:
+        if arg.type == "identifier" and _node_text(arg, source) == name:
+            return True
+        if arg.type == "selector_expression":
+            field = arg.child_by_field_name("field")
+            if field is not None and _node_text(field, source) == name:
+                return True
+        if arg.type == "call_expression" and _go_call_references_handler(arg, name, source):
+            # e.g. http.Handle("/x", http.HandlerFunc(myHandler))
+            return True
+    return False
+
+
+def _walk_go_route_registrations(root: Node, name: str, source: bytes) -> EntrypointKind | None:
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "call_expression":
+            kind = _is_go_http_route_call(node, source)
+            if kind is not None and _go_call_references_handler(node, name, source):
+                return kind
+        stack.extend(node.children)
+    return None
+
+
+def _go_uses_cli_args(fn_node: Node, source: bytes) -> bool:
+    stack = [fn_node]
+    while stack:
+        node = stack.pop()
+        if node.type == "selector_expression" and _node_text(node, source) in (
+            "os.Args",
+            "cobra.Command",
+        ):
+            return True
+        stack.extend(node.children)
+    return False
+
+
+def _detect_go_entrypoint(
+    fn: FunctionDef,
+    fn_node: Node,
+    root: Node,
+    source: bytes,
+    files: list[Path],
+) -> EntrypointKind | None:
+    if fn.name == "main" and fn_node.type == "function_declaration":
+        return EntrypointKind.CLI_ARGUMENT
+    if sig_kind := _go_signature_entrypoint(fn_node, source):
+        return sig_kind
+    if (
+        fn_node.type == "func_literal"
+        and fn_node.parent is not None
+        and fn_node.parent.type == "argument_list"
+        and fn_node.parent.parent is not None
+        and fn_node.parent.parent.type == "call_expression"
+        and (inline_kind := _is_go_http_route_call(fn_node.parent.parent, source)) is not None
+    ):
+        return inline_kind
+    if _go_uses_cli_args(fn_node, source):
+        return EntrypointKind.CLI_ARGUMENT
+
+    if fn.name != "<anonymous>":
+        if same_file := _walk_go_route_registrations(root, fn.name, source):
+            return same_file
+        for file_path in files:
+            if queries.language_for_path(file_path) != "go":
+                continue
+            text = read_text_full(file_path)
+            if text is None or fn.name not in text:
+                continue
+            other_src = text.encode("utf-8")
+            other_root = queries.parse(other_src, "go")
+            if hit := _walk_go_route_registrations(other_root, fn.name, other_src):
+                return hit
+    return None
+
+
+def _java_annotation_name(deco: str) -> str:
+    head = deco.lstrip("@").split("(", 1)[0].strip()
+    return head.rsplit(".", 1)[-1]
+
+
+def _java_enclosing_class_info(fn_node: Node, source: bytes) -> tuple[set[str], str | None]:
+    cur: Node | None = fn_node.parent
+    while cur is not None and cur.type != "class_declaration":
+        cur = cur.parent
+    if cur is None:
+        return set(), None
+    annotations: set[str] = set()
+    superclass: str | None = None
+    for child in cur.children:
+        if child.type == "modifiers":
+            for mod in child.children:
+                if mod.type in ("marker_annotation", "annotation"):
+                    annotations.add(_java_annotation_name(_node_text(mod, source)))
+        elif child.type == "superclass":
+            superclass = _node_text(child, source)
+    return annotations, superclass
+
+
+def _detect_java_entrypoint(
+    fn: FunctionDef,
+    fn_node: Node,
+    source: bytes,
+) -> EntrypointKind | None:
+    for deco in fn.decorators:
+        ann = _java_annotation_name(deco)
+        if ann in _JAVA_HTTP_ANNOTATIONS:
+            return EntrypointKind.HTTP_HANDLER
+        if ann in _JAVA_QUEUE_ANNOTATIONS:
+            return EntrypointKind.QUEUE_CONSUMER
+        if ann in _JAVA_SCHEDULED_ANNOTATIONS:
+            return EntrypointKind.SCHEDULED_JOB
+        if ann in _JAVA_RPC_ANNOTATIONS:
+            return EntrypointKind.RPC_HANDLER
+
+    if fn.name == "main" and fn_node.type == "method_declaration":
+        mods = next((c for c in fn_node.children if c.type == "modifiers"), None)
+        params = fn_node.child_by_field_name("parameters")
+        mods_text = _node_text(mods, source) if mods is not None else ""
+        params_text = _node_text(params, source) if params is not None else ""
+        if "public" in mods_text and "static" in mods_text and "String" in params_text:
+            return EntrypointKind.CLI_ARGUMENT
+
+    if fn.name in _JAVA_SERVLET_METHODS:
+        class_anns, superclass = _java_enclosing_class_info(fn_node, source)
+        params = fn_node.child_by_field_name("parameters")
+        params_text = _node_text(params, source) if params is not None else ""
+        if (
+            "WebServlet" in class_anns
+            or (superclass is not None and "HttpServlet" in superclass)
+            or "HttpServletRequest" in params_text
+        ):
+            return EntrypointKind.HTTP_HANDLER
+    return None
+
+
 def _detect_entrypoint(
     fn: FunctionDef,
     root: Node,
@@ -477,16 +719,21 @@ def _detect_entrypoint(
     language: LanguageName,
     files: list[Path],
 ) -> EntrypointKind | None:
-    """Detect framework entrypoints for Python (decorators) and JS/TS/TSX."""
-    if deco_kind := _entrypoint_kind(fn.decorators):
-        return deco_kind
+    """Detect framework entrypoints for Python, JS/TS/TSX, Go, and Java."""
     if language == "python":
-        return None
+        return _entrypoint_kind(fn.decorators)
 
     fn_node = _function_ast_node(root, fn)
     if fn_node is None:
         return None
 
+    if language == "go":
+        return _detect_go_entrypoint(fn, fn_node, root, source, files)
+    if language == "java":
+        return _detect_java_entrypoint(fn, fn_node, source)
+
+    if deco_kind := _entrypoint_kind(fn.decorators):
+        return deco_kind
     if inline_kind := _inline_js_callback_entrypoint(fn_node, source):
         return inline_kind
     if next_kind := _next_js_entrypoint(fn, fn_node, relative_path):
@@ -499,7 +746,7 @@ def _detect_entrypoint(
             return same_file
         for file_path in files:
             file_lang = queries.language_for_path(file_path)
-            if file_lang is None or file_lang == "python":
+            if file_lang is None or file_lang in ("python", "go", "java"):
                 continue
             text = read_text_full(file_path)
             if text is None or fn.name not in text:
@@ -676,6 +923,45 @@ def _is_trusted_js_sanitizer(call: CallExpr, imported_modules: set[str]) -> bool
     return False
 
 
+def _is_trusted_go_sanitizer(call: CallExpr, imported_modules: set[str]) -> bool:
+    """Recognize known-safe Go sanitizers (`html.EscapeString`, `url.QueryEscape`, etc.)."""
+    q = call.qualified_name or call.name
+    if q in _GO_TRUSTED_SANITIZERS:
+        return True
+    if "html" in imported_modules and call.name == "EscapeString":
+        return True
+    if "net/url" in imported_modules and call.name in ("QueryEscape", "PathEscape"):
+        return True
+    if "path/filepath" in imported_modules and call.name == "Clean":
+        return True
+    return "path" in imported_modules and q == "path.Clean"
+
+
+def _is_trusted_java_sanitizer(call: CallExpr, imported_modules: set[str]) -> bool:
+    """Recognize known-safe Java sanitizers (ESAPI, Encode, StringEscapeUtils, JDBC)."""
+    q = call.qualified_name or call.name
+    if q.startswith("ESAPI.") or (
+        "ESAPI.encoder()." in q and call.name.startswith(("encodeFor", "canonicalize"))
+    ):
+        return True
+    if any(m.startswith("org.owasp.esapi") for m in imported_modules) and call.name.startswith(
+        "encodeFor"
+    ):
+        return True
+    if q.startswith(("Encode.for", "org.owasp.encoder.Encode.for")):
+        return True
+    if "org.owasp.encoder.Encode" in imported_modules and call.name.startswith("for"):
+        return True
+    if (
+        q.startswith("StringEscapeUtils.")
+        or any(m.endswith(".StringEscapeUtils") for m in imported_modules)
+    ) and call.name.startswith("escape"):
+        return True
+    return call.name in ("prepareStatement", "PreparedStatement") or q.startswith(
+        "PreparedStatement."
+    )
+
+
 def _check_sanitizers(
     ctx: _Ctx,
     callees: list[CallExpr],
@@ -698,6 +984,26 @@ def _check_sanitizers(
             if call.name in _PYTHON_TRUSTED_SANITIZER_NAMES:
                 sanitizers.append(SanitizerCall(name=call.name, location=location, confirmed=True))
                 continue
+        elif language == "go":
+            if _is_trusted_go_sanitizer(call, imported_modules):
+                sanitizers.append(
+                    SanitizerCall(
+                        name=call.qualified_name or call.name,
+                        location=location,
+                        confirmed=True,
+                    )
+                )
+                continue
+        elif language == "java":
+            if _is_trusted_java_sanitizer(call, imported_modules):
+                sanitizers.append(
+                    SanitizerCall(
+                        name=call.qualified_name or call.name,
+                        location=location,
+                        confirmed=True,
+                    )
+                )
+                continue
         else:
             if _is_trusted_js_sanitizer(call, imported_modules):
                 sanitizers.append(
@@ -716,7 +1022,7 @@ def _check_sanitizers(
                     name=call.name, location=location, definition=resolved, confirmed=True
                 )
             )
-        elif language != "python" and call.name == "safeParse":
+        elif language in ("javascript", "typescript", "tsx") and call.name == "safeParse":
             sanitizers.append(
                 SanitizerCall(
                     name=call.qualified_name or call.name,
@@ -876,7 +1182,7 @@ def build_context_bundle(finding: FindingRef, repo_root: Path) -> ContextBundle:
     if enclosing_fn is None:
         module_span = (
             _make_module_span(ctx, relative_path, text, flagged.line, language)
-            if language != "python"
+            if language in ("javascript", "typescript", "tsx")
             else None
         )
         if module_span is not None:

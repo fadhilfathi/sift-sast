@@ -16,12 +16,14 @@ from importlib import resources
 from pathlib import Path
 from typing import Literal
 
+import tree_sitter_go as tsgo
+import tree_sitter_java as tsjava
 import tree_sitter_javascript as tsjs
 import tree_sitter_python as tsp
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-LanguageName = Literal["python", "javascript", "typescript", "tsx"]
+LanguageName = Literal["python", "javascript", "typescript", "tsx", "go", "java"]
 
 EXTENSION_LANGUAGE: dict[str, LanguageName] = {
     ".py": "python",
@@ -34,6 +36,8 @@ EXTENSION_LANGUAGE: dict[str, LanguageName] = {
     ".mts": "typescript",
     ".cts": "typescript",
     ".tsx": "tsx",
+    ".go": "go",
+    ".java": "java",
 }
 
 #: Names that mean "the real callee cannot be determined from the AST alone."
@@ -41,6 +45,10 @@ EXTENSION_LANGUAGE: dict[str, LanguageName] = {
 #: DYNAMIC_DISPATCH trigger.
 PYTHON_DYNAMIC_CALL_NAMES = frozenset({"getattr", "setattr", "eval", "exec", "__import__"})
 JS_DYNAMIC_CALL_NAMES = frozenset({"eval", "Function"})
+GO_DYNAMIC_CALL_NAMES = frozenset({"MethodByName", "CallSlice"})
+JAVA_DYNAMIC_CALL_NAMES = frozenset(
+    {"forName", "getMethod", "getDeclaredMethod", "newInstance", "loadClass", "eval"}
+)
 DYNAMIC_CALL_NAMES = PYTHON_DYNAMIC_CALL_NAMES
 
 DYNAMIC_CALL_NAMES_BY_LANGUAGE: dict[LanguageName, frozenset[str]] = {
@@ -48,6 +56,8 @@ DYNAMIC_CALL_NAMES_BY_LANGUAGE: dict[LanguageName, frozenset[str]] = {
     "javascript": JS_DYNAMIC_CALL_NAMES,
     "typescript": JS_DYNAMIC_CALL_NAMES,
     "tsx": JS_DYNAMIC_CALL_NAMES,
+    "go": GO_DYNAMIC_CALL_NAMES,
+    "java": JAVA_DYNAMIC_CALL_NAMES,
 }
 
 #: Not a Python package — a plain resource subdirectory under sift.context, so
@@ -58,6 +68,8 @@ _QUERY_DIR_BY_LANGUAGE: dict[LanguageName, tuple[str, ...]] = {
     "javascript": ("tree_sitter_queries", "javascript"),
     "typescript": ("tree_sitter_queries", "typescript"),
     "tsx": ("tree_sitter_queries", "typescript"),
+    "go": ("tree_sitter_queries", "go"),
+    "java": ("tree_sitter_queries", "java"),
 }
 
 _ANONYMOUS_FUNCTION = "<anonymous>"
@@ -73,6 +85,12 @@ _IMPORT_REQUIRE_RE = re.compile(
     r"""require\(\s*['"](?P<mod>[^'"]+)['"]\s*\)""",
 )
 _DESTRUCTURED_LHS_RE = re.compile(r"""\{(?P<body>[^}]*)\}""")
+_GO_IMPORT_SPEC_RE = re.compile(
+    r"""^(?:(?P<alias>[A-Za-z_][A-Za-z0-9_]*|\.)\s+)?["`](?P<mod>[^"`]+)["`]$"""
+)
+_JAVA_IMPORT_RE = re.compile(
+    r"""^import\s+(?P<static>static\s+)?(?P<target>[A-Za-z_][A-Za-z0-9_.]*(?:\.\*)?)\s*;$"""
+)
 
 
 def language_for_path(path: str | Path) -> LanguageName | None:
@@ -95,7 +113,7 @@ def python_parser() -> Parser:
     return Parser(python_language())
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def tree_sitter_language(language: LanguageName = "python") -> Language:
     """Return the compiled tree-sitter Language object for `language`."""
     if language == "python":
@@ -104,10 +122,14 @@ def tree_sitter_language(language: LanguageName = "python") -> Language:
         return Language(tsjs.language())
     if language == "typescript":
         return Language(tsts.language_typescript())
+    if language == "go":
+        return Language(tsgo.language())
+    if language == "java":
+        return Language(tsjava.language())
     return Language(tsts.language_tsx())
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def parser_for(language: LanguageName = "python") -> Parser:
     """Return a cached tree-sitter Parser for `language`."""
     if language == "python":
@@ -193,6 +215,23 @@ def _collect_ts_method_decorators(def_node: Node) -> list[Node]:
     return preceding
 
 
+def _collect_java_annotations(def_node: Node) -> list[Node]:
+    """Annotation nodes inside the `modifiers` child of a Java method or constructor."""
+    if def_node.type not in (
+        "method_declaration",
+        "constructor_declaration",
+        "compact_constructor_declaration",
+    ):
+        return []
+    annotations: list[Node] = []
+    for child in def_node.children:
+        if child.type == "modifiers":
+            for mod in child.children:
+                if mod.type in ("marker_annotation", "annotation"):
+                    annotations.append(mod)
+    return annotations
+
+
 def iter_functions(
     root: Node, source: bytes, language: LanguageName = "python"
 ) -> list[FunctionDef]:
@@ -237,6 +276,8 @@ def iter_functions(
         deco_nodes = list(captures.get("deco", []))
         if not deco_nodes and language in ("typescript", "tsx"):
             deco_nodes = _collect_ts_method_decorators(def_node)
+        elif not deco_nodes and language == "java":
+            deco_nodes = _collect_java_annotations(def_node)
         decorators = tuple(
             source[d.start_byte : d.end_byte].decode("utf-8", errors="replace") for d in deco_nodes
         )
@@ -288,20 +329,45 @@ def iter_calls(node: Node, source: bytes, language: LanguageName = "python") -> 
         name_node = _one(captures, "name")
         if call_node is None or name_node is None:
             continue
-        callee_node = call_node.child_by_field_name("function") or call_node.child_by_field_name(
-            "constructor"
+        name_text = source[name_node.start_byte : name_node.end_byte].decode(
+            "utf-8", errors="replace"
         )
-        qualified_name = (
-            source[callee_node.start_byte : callee_node.end_byte].decode("utf-8", errors="replace")
-            if callee_node is not None
-            else None
-        )
+        if language == "java":
+            if call_node.type == "method_invocation":
+                obj_node = call_node.child_by_field_name("object")
+                if obj_node is not None:
+                    obj_text = source[obj_node.start_byte : obj_node.end_byte].decode(
+                        "utf-8", errors="replace"
+                    )
+                    qualified_name: str | None = f"{obj_text}.{name_text}"
+                else:
+                    qualified_name = name_text
+            elif call_node.type == "object_creation_expression":
+                type_node = call_node.child_by_field_name("type")
+                qualified_name = (
+                    source[type_node.start_byte : type_node.end_byte].decode(
+                        "utf-8", errors="replace"
+                    )
+                    if type_node is not None
+                    else name_text
+                )
+            else:
+                qualified_name = name_text
+        else:
+            callee_node = call_node.child_by_field_name(
+                "function"
+            ) or call_node.child_by_field_name("constructor")
+            qualified_name = (
+                source[callee_node.start_byte : callee_node.end_byte].decode(
+                    "utf-8", errors="replace"
+                )
+                if callee_node is not None
+                else None
+            )
         start_line, end_line = _line(call_node)
         calls.append(
             CallExpr(
-                name=source[name_node.start_byte : name_node.end_byte].decode(
-                    "utf-8", errors="replace"
-                ),
+                name=name_text,
                 start_line=start_line,
                 end_line=end_line,
                 start_byte=call_node.start_byte,
@@ -380,11 +446,41 @@ def _parse_js_import_text(text: str) -> tuple[str | None, tuple[str, ...]]:
     return None, ()
 
 
+def _parse_go_import_text(text: str) -> tuple[str | None, tuple[str, ...]]:
+    """Best-effort module + alias from a Go `import_spec` node's text."""
+    stripped = text.strip()
+    if match := _GO_IMPORT_SPEC_RE.match(stripped):
+        alias = match.group("alias")
+        module = match.group("mod")
+        names = (alias,) if alias and alias not in ("_", ".") else ()
+        return module, names
+    return None, ()
+
+
+def _parse_java_import_text(text: str) -> tuple[str | None, tuple[str, ...]]:
+    """Best-effort module + imported symbol from a Java `import_declaration`."""
+    stripped = text.strip()
+    if match := _JAVA_IMPORT_RE.match(stripped):
+        target = match.group("target")
+        if target.endswith(".*"):
+            return target[:-2], ("*",)
+        if match.group("static"):
+            cls, _, member = target.rpartition(".")
+            return (cls or target), (member,) if member else ()
+        _, _, cls_name = target.rpartition(".")
+        return target, (cls_name,) if cls_name else ()
+    return None, ()
+
+
 def _parse_import_text(
     text: str, language: LanguageName = "python"
 ) -> tuple[str | None, tuple[str, ...]]:
     if language == "python":
         return _parse_python_import_text(text)
+    if language == "go":
+        return _parse_go_import_text(text)
+    if language == "java":
+        return _parse_java_import_text(text)
     return _parse_js_import_text(text)
 
 
