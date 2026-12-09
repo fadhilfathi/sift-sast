@@ -159,6 +159,7 @@ def test_resolvable_by_class_reports_without_acting() -> None:
         ("web/components/Button.test.tsx", FileClass.TEST),
         ("web/components/Button.spec.ts", FileClass.TEST),
         ("src/java/com/x/FooTest.java", FileClass.TEST),
+        ("src/test/java/com/x/FooHelper.java", FileClass.TEST),
         ("conftest.py", FileClass.TEST),
         ("tests/fixtures/sample.json", FileClass.FIXTURE),
         ("testdata/input.txt", FileClass.FIXTURE),
@@ -167,6 +168,9 @@ def test_resolvable_by_class_reports_without_acting() -> None:
         ("api/service.pb.go", FileClass.GENERATED),
         ("static/app.min.js", FileClass.GENERATED),
         ("build/output.js", FileClass.GENERATED),
+        ("target/classes/App.java", FileClass.GENERATED),
+        ("generated-sources/openapi/Api.java", FileClass.GENERATED),
+        (".gradle/caches/Init.java", FileClass.GENERATED),
     ],
     ids=lambda v: v if isinstance(v, str) else "",
 )

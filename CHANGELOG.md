@@ -7,6 +7,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- **Go and Java tree-sitter context support** (`sift.context`, `sift.prefilter`):
+  - Added `tree-sitter-go>=0.23` and `tree-sitter-java>=0.23` dependencies (with mypy `ignore_missing_imports` overrides) and `function_bounds.scm`, `calls.scm`, and `imports.scm` queries under `src/sift/context/tree_sitter_queries/go/` and `src/sift/context/tree_sitter_queries/java/`.
+  - Extended `sift.context.queries` and `sift.context.builder` for `go` (`.go`) and `java` (`.java`) dispatch, dynamic `CodeSpan.language` population, directory pruning (`vendor/`, `target/`, `build/`, `.gradle/`), Go/Java dynamic-dispatch detection (`MethodByName`, `CallSlice`; `forName`, `getMethod`, `getDeclaredMethod`, `newInstance`, `loadClass`, `eval`), and Go/Java import parsing (single, grouped, aliased, blank, dot Go imports; regular, static, and wildcard Java imports).
+  - Added Go and Java entrypoint detection (`net/http`, `gorilla/mux`, `gin`, `echo`, `fiber`, inline and cross-file Go route registration, `func main()`; Spring Web annotations, JAX-RS annotations, `HttpServlet`/`@WebServlet`, `@KafkaListener`/`@RabbitListener`/`@JmsListener`/`@SqsListener`, `@Scheduled`, and `public static void main(String[] args)`) and sanitizer recognition (`html.EscapeString`, `url.QueryEscape`, `url.PathEscape`, `filepath.Clean`; `ESAPI`, `Encode.forHtml`, `StringEscapeUtils`, `PreparedStatement`).
+  - Added `generated-sources` and `.gradle` to `GENERATED_DIRS` in `sift.prefilter.classify` alongside existing Go (`*_test.go`, `vendor/`, `*.pb.go`) and Java (`*Test.java`, `src/test/`, `target/`) rules.
+  - Added unit and fixture tests in `tests/test_context_queries_go_java.py`, `tests/test_context_builder_go_java.py`, `tests/fixtures/go/`, `tests/fixtures/java/`, and `tests/fixtures/go_java_project/`, preserving the zero-LLM invariant (`tests/test_no_llm.py`).
+
+### Changed
+
+- Bumped version `0.3.0` -> `0.4.0`.
+- Ran `uv run python evals/measure_triability.py` without local pinned target repo checkouts: `0 / 103 (0.0%)` triable (`52` `javascript_source_no_repo_checkout`, `28` `unsupported_language_source` — including the 13 `.yml` workflow findings in `google-gson` and `gorilla-mux`, `23` `python_source_no_repo_checkout`); checkout-backed re-measurement pending.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
@@ -193,6 +209,8 @@ before trusting anything about its accuracy.
 - PyPI publishing is not set up for this release; `pip install sift-sast`
   does not work yet. Install from source or via the GitHub Action.
 
-[Unreleased]: https://github.com/fadhilfathi/sift-sast/compare/v0.2.0...main
+[Unreleased]: https://github.com/fadhilfathi/sift-sast/compare/v0.4.0...main
+[0.4.0]: https://github.com/fadhilfathi/sift-sast/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/fadhilfathi/sift-sast/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/fadhilfathi/sift-sast/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/fadhilfathi/sift-sast/releases/tag/v0.1.0

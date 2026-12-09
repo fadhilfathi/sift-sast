@@ -82,10 +82,12 @@ GENERATED_DIRS = frozenset(
         "generated",
         "__generated__",
         "_generated",
+        "generated-sources",
         "build",
         "dist",
         "target",
         ".next",
+        ".gradle",
     }
 )
 

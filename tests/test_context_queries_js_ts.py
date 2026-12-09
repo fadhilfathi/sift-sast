@@ -47,7 +47,9 @@ def test_language_for_path_maps_all_supported_extensions() -> None:
     assert language_for_path("a.mts") == "typescript"
     assert language_for_path("a.cts") == "typescript"
     assert language_for_path("a.tsx") == "tsx"
-    assert language_for_path("a.java") is None
+    assert language_for_path("a.go") == "go"
+    assert language_for_path("a.java") == "java"
+    assert language_for_path("a.rs") is None
     assert language_for_path("template.html") is None
 
 
